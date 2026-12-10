@@ -1,0 +1,27 @@
+name: macOS build and tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-26
+    timeout-minutes: 18
+    defaults:
+      run:
+        working-directory: macos
+    steps:
+      - uses: actions/checkout@v6
+      - run: swift --version
+      - run: swift test -c release
+      - name: Build local app bundle
+        run: |
+          app="$(./scripts/build-app.sh)"
+          plutil -lint "$app/Contents/Info.plist"
+          codesign --verify --strict "$app"

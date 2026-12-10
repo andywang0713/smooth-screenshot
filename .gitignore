@@ -1,0 +1,14 @@
+.DS_Store
+.build/
+.swiftpm/
+dist/
+*.log
+*.dSYM
+*.xcuserstate
+xcuserdata/
+.env
+.env.*
+.dev.vars
+.dev.vars.*
+*.p12
+*.mobileprovision

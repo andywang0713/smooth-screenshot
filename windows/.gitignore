@@ -1,0 +1,11 @@
+**/bin/
+**/obj/
+**/.vs/
+artifacts/
+tessdata/
+*.user
+*.suo
+*.pfx
+*.snk
+*.env
+.DS_Store
