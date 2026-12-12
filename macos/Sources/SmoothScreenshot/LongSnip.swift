@@ -4,18 +4,21 @@ import SmoothScreenshotKit
 
 @MainActor
 enum LongSnip {
-    static func run(frame: CGRect? = nil, annotations: [Markup] = [], mode: ScrollCaptureMode? = nil) async {
+    static func run(frame: CGRect?, annotations: [Markup], mode: ScrollCaptureMode) async {
         let targetFrame: CGRect
         if let frame {
             targetFrame = frame
             AppLog.write("长图使用当前选区 \(AppLog.box(frame))")
         } else {
-            guard let target = await WindowChooser().choose() else { return }
+            guard let target = await WindowChooser().choose(mode: mode) else { return }
             targetFrame = target.frame
             AppLog.write("长图选定窗口 \(AppLog.box(target.frame))")
         }
-        // Give the capture overlay time to leave the WindowServer composition.
-        do { try await Task.sleep(for: .milliseconds(160)) } catch { return }
+        // The manual mask can replace the selection immediately because the
+        // scrolling capture filter already excludes all of our windows.
+        if mode == .automatic {
+            do { try await Task.sleep(for: .milliseconds(160)) } catch { return }
+        }
         guard let result = await ScrollCaptureCoordinator.run(frame: targetFrame, mode: mode) else { return }
         AppLog.write("长图完成 \(result.screens) 屏 \(result.image.width)x\(result.image.height) 缺口 \(result.gaps.count)")
         EditorController.open(
@@ -36,7 +39,7 @@ private final class WindowChooser: NSObject {
     private var continuation: CheckedContinuation<ListedWindow?, Never>?
     private var finished = false
 
-    func choose() async -> ListedWindow? {
+    func choose(mode: ScrollCaptureMode) async -> ListedWindow? {
         let primaryHeight = (NSScreen.screens.first { $0.frame.origin == .zero } ?? NSScreen.screens[0]).frame.height
         listed = WindowProbe.windows(primaryHeight: primaryHeight)
         return await withCheckedContinuation { continuation in
@@ -53,6 +56,9 @@ private final class WindowChooser: NSObject {
                 window.setFrame(screen.frame, display: true)
                 let view = WindowChooseView(frame: NSRect(origin: .zero, size: screen.frame.size))
                 view.chooser = self
+                view.hint = mode == .automatic
+                    ? "选取窗口后开始自动滚动 · 按 Esc 取消"
+                    : "选取窗口后向下滚动，右下角可预览 · 按 Esc 取消"
                 window.contentView = view
                 window.makeKeyAndOrderFront(nil)
                 windows.append(window)
@@ -90,6 +96,7 @@ private final class WindowChooser: NSObject {
 
 private final class WindowChooseView: NSView {
     weak var chooser: WindowChooser?
+    var hint = ""
     override var acceptsFirstResponder: Bool { true }
 
     override func updateTrackingAreas() {
@@ -111,7 +118,7 @@ private final class WindowChooseView: NSView {
             border.lineWidth = 3
             border.stroke()
         }
-        let text = "点击要截长图的窗口。然后在窗口里滚动，会一段段接上。Esc 取消" as NSString
+        let text = hint as NSString
         let attributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 13, weight: .medium),
             .foregroundColor: NSColor.white,

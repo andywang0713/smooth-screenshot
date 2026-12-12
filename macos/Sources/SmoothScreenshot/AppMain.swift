@@ -66,8 +66,8 @@ struct MenuBody: View {
     var body: some View {
         Button("截图  F1") { AppController.shared.snip() }
         Menu("截长图") {
-            Button("自动滚动") { AppController.shared.snipLong() }
-            Button("手动滚动") { AppController.shared.snipLong(mode: .manual) }
+            Button("自动长图") { AppController.shared.snipLong(mode: .automatic) }
+            Button("手动长图") { AppController.shared.snipLong(mode: .manual) }
         }
         Menu("更多截图方式") {
             Button("截取活动窗口") { AppController.shared.snipFrontWindow() }
@@ -198,7 +198,7 @@ final class AppController {
         Task { await capture(preset: frame, immediate: frame != nil) }
     }
 
-    func snipLong(frame: CGRect? = nil, annotations: [Markup] = [], mode: ScrollCaptureMode? = nil) {
+    func snipLong(frame: CGRect? = nil, annotations: [Markup] = [], mode: ScrollCaptureMode) {
         guard session == nil, !busy else { return }
         fixedSizeBox?.dismiss()
         busy = true
@@ -206,7 +206,7 @@ final class AppController {
             defer { busy = false }
             let hidden = PinBoard.shared.hideForCapture()
             defer { PinBoard.shared.restoreAfterCapture(hidden) }
-            AppLog.write("屏幕录制预检=\(Permissions.screenCapturePreflight())，继续尝试截长图 mode=\(String(describing: mode))")
+            AppLog.write("屏幕录制预检=\(Permissions.screenCapturePreflight())，继续尝试截长图 mode=\(mode)")
             await LongSnip.run(frame: frame, annotations: annotations, mode: mode)
         }
     }

@@ -52,36 +52,63 @@ final class ToolbarTextInputTests: XCTestCase {
     }
 
     @MainActor
-    func testNarrowToolbarKeepsCompleteAndToolMenuReachable() throws {
-        let host = ToolbarTestWindow(contentRect: CGRect(x: 100, y: 100, width: 350, height: 86),
-                                     styleMask: .borderless, backing: .buffered, defer: false)
+    func testNarrowCaptureToolbarKeepsMenuAndScrollingScreenshotReachable() throws {
+        let host = SnipWindow(contentRect: CGRect(x: 100, y: 100, width: 350, height: 290),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        host.level = NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()) + 1)
         host.alphaValue = 0
-        let root = NSView(frame: CGRect(x: 0, y: 0, width: 350, height: 86))
+        let root = SnipCanvasView(frame: CGRect(x: 0, y: 0, width: 350, height: 290))
         host.contentView = root
-        let toolbar = AnnotateToolbar(frame: CGRect(x: 8, y: 12, width: 330, height: 44))
-        toolbar.frame = CGRect(x: 8, y: 12, width: 330, height: 44)
+        let toolbar = AnnotateToolbar(frame: CGRect(x: 8, y: 225, width: 330, height: 44))
+        let recipient = ToolbarRecipient(toolbar: toolbar)
+        toolbar.delegate = recipient
+        recipient.refresh()
         root.addSubview(toolbar)
         host.orderFrontRegardless()
         defer { toolbar.closeOptions(); host.orderOut(nil) }
         root.layoutSubtreeIfNeeded()
-        for label in ["更多工具和操作", "完成并复制"] {
-            let button = try XCTUnwrap(descendants(toolbar).compactMap { $0 as? NSButton }
-                .first { $0.accessibilityLabel() == label })
+        let buttons = descendants(toolbar).compactMap { $0 as? NSButton }
+        let more = try XCTUnwrap(buttons.first { $0.accessibilityLabel() == "更多工具和操作" })
+        let complete = try XCTUnwrap(buttons.first { $0.accessibilityLabel() == "完成并复制" })
+        let autoCapture = try XCTUnwrap(buttons.first { $0.accessibilityLabel() == "自动长图" })
+        let manualCapture = try XCTUnwrap(buttons.first { $0.accessibilityLabel() == "手动长图" })
+        for button in [more, complete, autoCapture, manualCapture] {
             let point = button.convert(CGPoint(x: button.bounds.midX, y: button.bounds.midY), to: root)
             XCTAssertTrue(root.hitTest(point) === button)
         }
-        let more = try XCTUnwrap(descendants(toolbar).compactMap { $0 as? NSButton }
-            .first { $0.accessibilityLabel() == "更多工具和操作" })
+        XCTAssertEqual(autoCapture.title, "自动长图")
+        XCTAssertEqual(manualCapture.title, "手动长图")
+        XCTAssertNotNil(autoCapture.image)
+        XCTAssertNotNil(manualCapture.image)
+        let existingWindows = NSApp.windows.count
         more.performClick(nil)
+        root.layoutSubtreeIfNeeded()
         XCTAssertTrue(toolbar.isShowingOptions)
-        let panel = try XCTUnwrap(NSApp.windows.first { window in
-            guard window !== host, let content = window.contentView, window.isVisible else { return false }
-            return descendants(content).compactMap { $0 as? NSButton }.contains { $0.title == "退出标注" }
-        })
-        panel.alphaValue = 0
-        let entries = descendants(try XCTUnwrap(panel.contentView)).compactMap { $0 as? NSButton }.map(\.title)
-        XCTAssertTrue(entries.contains("文字"))
-        XCTAssertTrue(entries.contains("翻译"))
+        XCTAssertEqual(NSApp.windows.count, existingWindows)
+        let panel = try XCTUnwrap(root.subviews.compactMap { $0 as? NSScrollView }.first)
+        XCTAssertTrue(panel.window === host)
+        XCTAssertTrue(root.bounds.contains(panel.frame))
+        XCTAssertLessThanOrEqual(panel.frame.maxY, toolbar.frame.minY)
+        XCTAssertTrue(panel.hasVerticalScroller)
+        let entries = descendants(panel).compactMap { $0 as? NSButton }
+        XCTAssertTrue(entries.contains { $0.title == "退出标注" })
+        XCTAssertTrue(entries.contains { $0.title == "文字" })
+        XCTAssertTrue(entries.contains { $0.title == "翻译" })
+        XCTAssertFalse(entries.contains { $0.title == "自动长图" || $0.title == "手动长图" })
+        let roundRect = try XCTUnwrap(entries.first { $0.title == "圆角矩形" })
+        let point = roundRect.convert(CGPoint(x: roundRect.bounds.midX, y: roundRect.bounds.midY), to: root)
+        XCTAssertTrue(root.hitTest(point) === roundRect)
+        roundRect.performClick(nil)
+        XCTAssertEqual(recipient.tool, .roundRect)
+        XCTAssertFalse(toolbar.isShowingOptions)
+        XCTAssertNil(panel.superview)
+
+        autoCapture.performClick(nil)
+        manualCapture.performClick(nil)
+        XCTAssertEqual(recipient.scrollCaptures, [.automatic, .manual])
+        toolbar.showsScrollCapture = false
+        XCTAssertTrue(autoCapture.isHidden)
+        XCTAssertTrue(manualCapture.isHidden)
     }
 
     @MainActor
@@ -98,6 +125,7 @@ private final class ToolbarRecipient: AnnotateToolbarDelegate {
     var tool: AnnotTool?
     var fontSize: CGFloat = 18
     var completions = 0
+    var scrollCaptures: [ScrollCaptureMode] = []
 
     init(toolbar: AnnotateToolbar) { self.toolbar = toolbar }
 
@@ -108,6 +136,7 @@ private final class ToolbarRecipient: AnnotateToolbarDelegate {
     func toolbarPick(tool: AnnotTool?) { self.tool = tool; refresh() }
     func toolbarAdjustSize(by step: CGFloat, text: Bool) { if text { fontSize += step * 2 }; refresh() }
     func toolbarComplete() { completions += 1 }
+    func toolbarScrollCapture(mode: ScrollCaptureMode) { scrollCaptures.append(mode) }
     func toolbarPick(color: AnnotColor) {}
     func toolbarToggleDash() {}
     func toolbarToggleTextBackground() {}

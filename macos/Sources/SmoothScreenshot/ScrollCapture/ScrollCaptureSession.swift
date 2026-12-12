@@ -31,7 +31,7 @@ enum ScrollCaptureError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .syntheticScrollIgnored:
-            "这个窗口没有响应自动滚动。请改用「手动滚动」，或先给最丝滑的开源截屏软件打开辅助功能权限。"
+            "这个窗口没有响应自动滚动。请改用「手动长图」，或先给最丝滑的开源截屏软件打开辅助功能权限。"
         case .noFrames:
             "没有采集到画面。请检查屏幕录制权限后重试。"
         case .targetNotScrollable:
@@ -84,6 +84,7 @@ final class ScrollCaptureSession {
     private let config: ScrollCaptureConfiguration
     private let targetFrame: CGRect
     private let status: (String) -> Void
+    private let onPreview: ((CGImage) -> Void)?
 
     private var finishRequested = false
     private var cancelRequested = false
@@ -96,13 +97,15 @@ final class ScrollCaptureSession {
         targetFrame: CGRect,
         driver: ScrollDriver?,
         config: ScrollCaptureConfiguration = .standard,
-        status: @escaping (String) -> Void = { _ in }
+        status: @escaping (String) -> Void = { _ in },
+        onPreview: ((CGImage) -> Void)? = nil
     ) {
         self.source = source
         self.targetFrame = targetFrame
         self.driver = driver
         self.config = config
         self.status = status
+        self.onPreview = onPreview
     }
 
     func requestFinish() { finishRequested = true }
@@ -290,6 +293,8 @@ final class ScrollCaptureSession {
     ) async -> (ScrollCaptureOutcome, [ScrollGap]) {
         var gaps: [ScrollGap] = []
         var lastSignature = source.signature(first)
+        await publishPreview(composer)
+        status("在选区内向下滚动，截够后点「完成」。")
         let started = Date()
         var outcome: ScrollCaptureOutcome = .userFinished
 
@@ -318,13 +323,15 @@ final class ScrollCaptureSession {
 
             switch await append(next, expectedShift: nil, composer: composer) {
             case .appended(let step):
+                if gaps.last?.screen == screens + 1 { gaps.removeLast() }
                 note(step)
-                status("手动滚动 · \(screens) 屏 · \(height) px")
+                await publishPreview(composer)
+                status("已拼 \(screens) 段 · \(height) px")
             case .noMatch(.ambiguous), .noMatch(.tooFast):
                 if gaps.last?.screen != screens + 1 {
                     gaps.append(ScrollGap(screen: screens + 1, reason: "滚动过快，可能缺失一段"))
                 }
-                status("检测到滚动过快，第 \(screens + 1) 屏可能不完整")
+                status("请往回滚一点，让画面重新接上")
             case .unchanged, .noMatch:
                 break
             }
@@ -351,6 +358,14 @@ final class ScrollCaptureSession {
             composer.composer.makeImage().map(ImageBox.init)
         }.value
         return boxed?.image
+    }
+
+    private func publishPreview(_ composer: ComposerBox) async {
+        guard let onPreview, !cancelRequested else { return }
+        let boxed = await Task.detached(priority: .userInitiated) {
+            composer.composer.makePreview(maxWidth: 460, maxHeight: 660).map(ImageBox.init)
+        }.value
+        if let boxed, !cancelRequested { onPreview(boxed.image) }
     }
 
     private func settledCapture() async throws -> CGImage {

@@ -51,6 +51,30 @@ public final class LongImageComposer {
         buffer.cgImage()
     }
 
+    /// Sample the stitched rows directly into a small preview. This avoids
+    /// allocating a full-resolution image on every scroll update.
+    public func makePreview(maxWidth: Int, maxHeight: Int) -> CGImage? {
+        guard maxWidth > 0, maxHeight > 0 else { return nil }
+        let scale = min(1, Double(maxWidth) / Double(width), Double(maxHeight) / Double(buffer.height))
+        let previewWidth = max(1, Int((Double(width) * scale).rounded()))
+        let previewHeight = max(1, Int((Double(buffer.height) * scale).rounded()))
+        var pixels = [UInt8](repeating: 0, count: previewWidth * previewHeight * 4)
+        let columns = (0..<previewWidth).map { (2 * $0 + 1) * width / (2 * previewWidth) * 4 }
+        var destination = 0
+        for row in 0..<previewHeight {
+            let rowOffset = (2 * row + 1) * buffer.height / (2 * previewHeight) * buffer.rowBytes
+            for columnOffset in columns {
+                let source = rowOffset + columnOffset
+                pixels[destination] = buffer.pixels[source]
+                pixels[destination + 1] = buffer.pixels[source + 1]
+                pixels[destination + 2] = buffer.pixels[source + 2]
+                pixels[destination + 3] = buffer.pixels[source + 3]
+                destination += 4
+            }
+        }
+        return RGBAImage(width: previewWidth, height: previewHeight, pixels: pixels).cgImage()
+    }
+
     private func compose(step: StitchStep, next: RGBAImage) -> Bool {
         let old = previous
         let baseHeight = buffer.height

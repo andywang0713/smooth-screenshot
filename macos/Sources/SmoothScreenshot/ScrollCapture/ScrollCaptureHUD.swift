@@ -5,27 +5,21 @@ enum ScrollCaptureMode {
     case manual
 }
 
-/// Small non-activating progress panel. It is excluded from the capture because
-/// ScreenCaptureKit filters out every SmoothScreenshot window.
 @MainActor
 final class ScrollCaptureHUD: NSObject {
-    private let panel: NSPanel
-    private let label: NSTextField
+    private var automaticPanel: NSPanel?
+    private let label = NSTextField(wrappingLabelWithString: "自动滚动准备中…")
+    private var manual: ManualScrollCaptureOverlay?
     var onFinish: () -> Void = {}
     var onCancel: () -> Void = {}
 
-    init(mode: ScrollCaptureMode) {
-        panel = NSPanel(
+    private func makeAutomaticPanel() -> NSPanel {
+        let panel = NSPanel(
             contentRect: NSRect(x: 0, y: 0, width: 460, height: 96),
             styleMask: [.titled, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
-        label = NSTextField(wrappingLabelWithString: mode == .automatic
-            ? "自动滚动准备中…"
-            : "在选区内向下滚动，App 会自动拼接。完成后点「完成」。")
-        super.init()
-
         panel.title = "滚动截图"
         panel.level = .floating
         panel.isReleasedWhenClosed = false
@@ -54,28 +48,51 @@ final class ScrollCaptureHUD: NSObject {
         content.addSubview(done)
         content.addSubview(cancel)
         panel.contentView = content
+        return panel
     }
 
-    func show(on screen: NSScreen) {
+    func show(on screen: NSScreen, selection: CGRect, mode: ScrollCaptureMode) {
+        if mode == .manual {
+            showManual(on: screen, selection: selection)
+            return
+        }
         let visible = screen.visibleFrame
-        panel.setFrameOrigin(NSPoint(
-            x: visible.midX - panel.frame.width / 2,
-            y: visible.minY + 24
-        ))
+        let panel = makeAutomaticPanel()
+        automaticPanel = panel
+        panel.setFrameOrigin(NSPoint(x: visible.midX - panel.frame.width / 2, y: visible.minY + 24))
         panel.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    func showManual(on screen: NSScreen, selection: CGRect) {
+        automaticPanel?.orderOut(nil)
+        automaticPanel = nil
+        let overlay = ManualScrollCaptureOverlay(
+            screen: screen, selection: selection, target: self,
+            cancel: #selector(cancelClicked), finish: #selector(finishClicked)
+        )
+        manual = overlay
+        overlay.show()
+    }
+
     func makeKey() {
-        panel.makeKey()
+        manual?.makeKey()
+        automaticPanel?.makeKey()
     }
 
     func update(_ status: String) {
         label.stringValue = status
     }
 
+    func updatePreview(_ image: CGImage) {
+        manual?.updatePreview(image)
+    }
+
     func close() {
-        panel.orderOut(nil)
+        manual?.close()
+        manual = nil
+        automaticPanel?.orderOut(nil)
+        automaticPanel = nil
     }
 
     @objc private func finishClicked() { onFinish() }

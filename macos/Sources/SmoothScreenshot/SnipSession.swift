@@ -256,7 +256,7 @@ final class SnipSession: AnnotateToolbarDelegate {
 
     func mouseDown(_ cocoa: CGPoint, flags: NSEvent.ModifierFlags, clicks: Int) {
         if let sizeBox { sizeBox.focus(); return }
-        toolbar.closeOptions()
+        if toolbar.isShowingOptions { toolbar.closeOptions(); return }
         textInserter.commit()
         mouse = cocoa
         if hitSizeBadge(cocoa) {
@@ -362,6 +362,7 @@ final class SnipSession: AnnotateToolbarDelegate {
     }
 
     func rightClick() {
+        if toolbar.isShowingOptions { toolbar.closeOptions(); return }
         if inlineTranslation.isRunning { inlineTranslation.cancel(); return }
         if phase == .annotating {
             if annotator?.draft != nil {
@@ -431,6 +432,7 @@ final class SnipSession: AnnotateToolbarDelegate {
             if event.keyCode == 53 { sizeBox.dismiss() }
             return
         }
+        if event.keyCode == 53, toolbar.isShowingOptions { toolbar.closeOptions(); return }
         if event.window?.firstResponder is NSTextView { return }
         let flags = event.modifierFlags
         let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
@@ -526,13 +528,13 @@ final class SnipSession: AnnotateToolbarDelegate {
         toolbarAtTop.toggle()
         positionToolbar()
     }
-    func toolbarScrollCapture() {
+    func toolbarScrollCapture(mode: ScrollCaptureMode) {
         guard let frame = selection else { return }
         commitTextEdits()
         let annotations = annotator?.annotations ?? []
         AppController.shared.remember(frame)
         end()
-        AppController.shared.snipLong(frame: frame, annotations: annotations)
+        AppController.shared.snipLong(frame: frame, annotations: annotations, mode: mode)
     }
     func toolbarSave() { finish(.save) }
     func toolbarPin() { finish(.pin) }

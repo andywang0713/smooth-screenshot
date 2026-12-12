@@ -12,11 +12,11 @@ enum ScrollCaptureCoordinator {
         case cancel
     }
 
-    static func run(frame: CGRect, mode requested: ScrollCaptureMode? = nil) async -> ScrollCaptureResult? {
+    static func run(frame: CGRect, mode requested: ScrollCaptureMode) async -> ScrollCaptureResult? {
         guard let screen = screen(containing: frame) else { return nil }
         let primaryHeight = primaryHeight()
         let target = window(under: frame, primaryHeight: primaryHeight)
-        var mode = requested ?? .automatic
+        var mode = requested
 
         if mode == .automatic, !Permissions.accessibilityTrusted(prompt: false) {
             switch permissionChoice() {
@@ -30,18 +30,53 @@ enum ScrollCaptureCoordinator {
             }
         }
 
-        let hud = ScrollCaptureHUD(mode: mode)
-        hud.show(on: screen)
-        defer { hud.close() }
+        let hud = ScrollCaptureHUD()
+        defer {
+            hud.onFinish = {}
+            hud.onCancel = {}
+            hud.close()
+        }
 
         let sampler = ViewportSampler(screen: screen, frame: frame)
+        var lastStatus = ""
+        func report(_ text: String) {
+            lastStatus = text
+            hud.update(text)
+        }
+
+        func makeSession(_ mode: ScrollCaptureMode) -> ScrollCaptureSession {
+            let driver: ScrollDriver? = mode == .automatic ? EventScrollDriver() : nil
+            let onPreview: ((CGImage) -> Void)?
+            if mode == .manual {
+                onPreview = { image in hud.updatePreview(image) }
+            } else {
+                onPreview = nil
+            }
+            let session = ScrollCaptureSession(
+                source: sampler, targetFrame: frame, driver: driver,
+                status: report, onPreview: onPreview
+            )
+            hud.onFinish = { session.requestFinish() }
+            hud.onCancel = { [weak hud] in
+                session.requestCancel()
+                hud?.close()
+            }
+            return session
+        }
+
+        let session = makeSession(mode)
+        hud.show(on: screen, selection: frame, mode: mode)
         do {
             try await sampler.prepare()
         } catch {
-            AppLog.write("长图采集源创建失败 \(error.localizedDescription)")
-            presentFailure(error.localizedDescription)
+            if !session.isCancelled {
+                AppLog.write("长图采集源创建失败 \(error.localizedDescription)")
+                hud.close()
+                presentFailure(error.localizedDescription)
+            }
             return nil
         }
+        guard !session.isCancelled else { return nil }
 
         let savedCursor = NSEvent.mouseLocation
         moveCursor(to: frame, primaryHeight: primaryHeight)
@@ -55,38 +90,23 @@ enum ScrollCaptureCoordinator {
             try? await Task.sleep(for: .milliseconds(180))
         }
         hud.makeKey()
+        let result = await session.run()
 
-        var lastStatus = ""
-        func report(_ text: String) {
-            lastStatus = text
-            hud.update(text)
-        }
-
-        var session: ScrollCaptureSession?
-        hud.onFinish = { session?.requestFinish() }
-        hud.onCancel = { session?.requestCancel() }
-        let driver: ScrollDriver? = mode == .automatic ? EventScrollDriver() : nil
-        session = ScrollCaptureSession(source: sampler, targetFrame: frame, driver: driver, status: report)
-        report(mode == .automatic
-            ? "自动滚动准备中…"
-            : "在选区内向下滚动，App 会自动拼接。完成后点「完成」。")
-
-        let result = await session?.run()
-
-        if result == nil, mode == .automatic, session?.isCancelled == false {
+        if result == nil, mode == .automatic, !session.isCancelled {
             AppLog.write("自动滚动失败，切换手动滚动：\(lastStatus)")
-            report("自动滚动不可用，已切换手动滚动。请在选区内向下滚动。")
-            let manual = ScrollCaptureSession(source: sampler, targetFrame: frame, driver: nil, status: report)
-            hud.onFinish = { manual.requestFinish() }
-            hud.onCancel = { manual.requestCancel() }
+            let manual = makeSession(.manual)
+            hud.showManual(on: screen, selection: frame)
+            hud.makeKey()
             let manualResult = await manual.run()
             if manualResult == nil, !manual.isCancelled {
+                hud.close()
                 presentFailure(lastStatus)
             }
             return manualResult
         }
 
-        if result == nil, session?.isCancelled == false {
+        if result == nil, !session.isCancelled {
+            hud.close()
             presentFailure(lastStatus)
         }
         return result
@@ -130,7 +150,7 @@ enum ScrollCaptureCoordinator {
         alert.messageText = "滚动截图需要辅助功能权限"
         alert.informativeText = "最丝滑的开源截屏软件要替你滚动页面，需要「辅助功能」权限。也可以在不开权限的情况下自己滚动页面。"
         alert.addButton(withTitle: "去授权")
-        alert.addButton(withTitle: "手动滚动")
+        alert.addButton(withTitle: "手动长图")
         alert.addButton(withTitle: "取消")
         switch alert.runModal() {
         case .alertFirstButtonReturn:
@@ -147,7 +167,7 @@ enum ScrollCaptureCoordinator {
         let alert = NSAlert()
         alert.messageText = "滚动截图没有完成"
         alert.informativeText = message.isEmpty
-            ? "请重试，或在菜单中选择「手动滚动」模式。"
+            ? "请重试，或选择「手动长图」。"
             : message
         alert.addButton(withTitle: "好")
         alert.runModal()

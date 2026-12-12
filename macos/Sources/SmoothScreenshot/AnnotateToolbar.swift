@@ -12,7 +12,7 @@ protocol AnnotateToolbarDelegate: AnyObject {
     func toolbarCopy()
     func toolbarComplete()
     func toolbarMoveToOppositeEdge()
-    func toolbarScrollCapture()
+    func toolbarScrollCapture(mode: ScrollCaptureMode)
     func toolbarRecording()
     func toolbarSave()
     func toolbarPin()
@@ -25,12 +25,12 @@ protocol AnnotateToolbarDelegate: AnyObject {
 extension AnnotateToolbarDelegate {
     func toolbarComplete() { toolbarCopy() }
     func toolbarMoveToOppositeEdge() {}
-    func toolbarScrollCapture() {}
+    func toolbarScrollCapture(mode: ScrollCaptureMode) {}
     func toolbarRecording() { RecordingPanel.shared.show() }
 }
 
 @MainActor
-final class AnnotateToolbar: NSVisualEffectView, NSPopoverDelegate {
+final class AnnotateToolbar: NSVisualEffectView {
     private struct Presentation: Equatable {
         let tool: AnnotTool?
         let color: AnnotColor
@@ -41,7 +41,13 @@ final class AnnotateToolbar: NSVisualEffectView, NSPopoverDelegate {
     }
 
     weak var delegate: AnnotateToolbarDelegate?
-    var showsScrollCapture = true
+    var showsScrollCapture = true {
+        didSet {
+            autoCapture.isHidden = !showsScrollCapture
+            manualCapture.isHidden = !showsScrollCapture
+            needsLayout = true
+        }
+    }
     var canMoveToOppositeEdge = false
     var completionTitle = "完成并复制" {
         didSet { registerHover(complete, name: completionTitle) }
@@ -54,7 +60,9 @@ final class AnnotateToolbar: NSVisualEffectView, NSPopoverDelegate {
     private let sizeControl = AnnotationSizeControl()
     private let more = NSButton()
     private let complete = NSButton()
-    private let extras = NSPopover()
+    private let autoCapture = NSButton()
+    private let manualCapture = NSButton()
+    private var options: NSScrollView?
     private var toolButtons: [(tool: AnnotTool?, button: NSButton)] = []
     private var mainTools: [(tool: AnnotTool?, button: NSButton)] = []
     private var namedControls: [ObjectIdentifier: String] = [:]
@@ -65,9 +73,11 @@ final class AnnotateToolbar: NSVisualEffectView, NSPopoverDelegate {
     private weak var hovered: NSView?
     private var hoverTracking: NSTrackingArea?
 
-    var preferredSize: NSSize { NSSize(width: row.frame.width + 90, height: 44) }
+    private var actionsWidth: CGFloat { showsScrollCapture ? 250 : 90 }
+    private var hidesCaptureTitles: Bool { bounds.width < 300 }
+    var preferredSize: NSSize { NSSize(width: row.frame.width + actionsWidth, height: 44) }
     var isEditingSize: Bool { sizeControl.isEditing }
-    var isShowingOptions: Bool { extras.isShown }
+    var isShowingOptions: Bool { options != nil }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -137,15 +147,32 @@ final class AnnotateToolbar: NSVisualEffectView, NSPopoverDelegate {
 
     override func layout() {
         super.layout()
-        scroll.frame = CGRect(x: 6, y: 6, width: max(0, bounds.width - 90), height: max(0, bounds.height - 12))
+        let longWidth: CGFloat = hidesCaptureTitles ? 30 : 76
+        let trailingWidth: CGFloat = 90 + (showsScrollCapture ? 2 * (longWidth + 4) : 0)
+        scroll.frame = CGRect(x: 6, y: 6, width: max(0, bounds.width - trailingWidth), height: max(0, bounds.height - 12))
         more.frame = CGRect(x: max(3, bounds.maxX - 80), y: bounds.midY - 15, width: 40, height: 30)
         complete.frame = CGRect(x: max(45, bounds.maxX - 36), y: bounds.midY - 15, width: 30, height: 30)
+        if showsScrollCapture {
+            var right = more.frame.minX
+            for button in [manualCapture, autoCapture] {
+                right = max(3, right - longWidth - 4)
+                button.frame = CGRect(x: right, y: bounds.midY - 15, width: longWidth, height: 30)
+                button.imagePosition = hidesCaptureTitles ? .imageOnly : .imageLeading
+            }
+        }
+        if let options { positionOptions(options) }
         if hovered != nil { positionHint() }
     }
 
     func closeOptions() {
         setHovered(nil)
-        if extras.isShown { extras.close() }
+        guard let options else { return }
+        options.removeFromSuperview()
+        self.options = nil
+        for entry in toolButtons where !mainTools.contains(where: { $0.button === entry.button }) {
+            selectedControls.remove(ObjectIdentifier(entry.button))
+        }
+        toolButtons = mainTools
     }
 
     private func build() {
@@ -207,6 +234,12 @@ final class AnnotateToolbar: NSVisualEffectView, NSPopoverDelegate {
         setup(more, symbol: nil, title: "更多", action: #selector(openOptions))
         registerHover(more, name: "更多工具和操作")
         addSubview(more)
+        setup(autoCapture, symbol: "rectangle.expand.vertical", title: "自动长图", action: #selector(startAutoCapture))
+        registerHover(autoCapture, name: "自动长图")
+        addSubview(autoCapture)
+        setup(manualCapture, symbol: "hand.draw", title: "手动长图", action: #selector(startManualCapture))
+        registerHover(manualCapture, name: "手动长图")
+        addSubview(manualCapture)
         setup(complete, symbol: "checkmark", title: "", action: #selector(finish))
         registerHover(complete, name: completionTitle)
         complete.contentTintColor = .systemGreen
@@ -214,9 +247,9 @@ final class AnnotateToolbar: NSVisualEffectView, NSPopoverDelegate {
     }
 
     @objc private func openOptions() {
-        if extras.isShown { closeOptions(); return }
+        if isShowingOptions { closeOptions(); return }
+        guard let host = superview, window != nil else { return }
         setHovered(nil)
-        let controller = NSViewController()
         var entries: [(String, String, Selector, AnnotTool?)] = []
         let isCompact = scroll.documentVisibleRect.width < row.bounds.width
         for tool in AnnotTool.allCases where isCompact || !mainTools.contains(where: { $0.tool == tool }) {
@@ -229,27 +262,33 @@ final class AnnotateToolbar: NSVisualEffectView, NSPopoverDelegate {
             ("mic", "录音工作台", #selector(record), nil),
             ("xmark", "退出标注", #selector(close), nil),
         ]
-        if showsScrollCapture { entries.insert(("rectangle.expand.vertical", "截长图", #selector(longCapture), nil), at: 5) }
         if canMoveToOppositeEdge {
             entries.append(("arrow.up.arrow.down", "工具栏换边", #selector(moveToolbar), nil))
         }
-        if isCompact {
+        if showsScrollCapture && hidesCaptureTitles {
             entries += [
-                ("character.bubble", "翻译", #selector(translateFromOptions), nil),
-                ("pin", "贴到屏幕", #selector(pinFromOptions), nil),
-                ("square.and.arrow.down", "保存", #selector(saveFromOptions), nil),
+                ("rectangle.expand.vertical", "自动长图", #selector(startAutoCapture), nil),
+                ("hand.draw", "手动长图", #selector(startManualCapture), nil),
             ]
         }
-        let width: CGFloat = 246
+        if isCompact {
+            entries += [
+                ("character.bubble", "翻译", #selector(translate), nil),
+                ("pin", "贴到屏幕", #selector(pin), nil),
+                ("square.and.arrow.down", "保存", #selector(save), nil),
+            ]
+        }
+        let width = max(1, min(246, host.bounds.width - 12))
         let height = CGFloat((entries.count + 1) / 2) * 34 + 16
-        let content = NSView(frame: CGRect(x: 0, y: 0, width: width, height: height))
-        content.appearance = NSAppearance(named: .darkAqua)
+        let content = AnnotationOptionsList(frame: CGRect(x: 0, y: 0, width: width, height: height))
+        let columnWidth = width / 2 - 10
         toolButtons = mainTools
         for (index, entry) in entries.enumerated() {
             let button = NSButton()
             setup(button, symbol: entry.0, title: entry.1, action: entry.2)
             button.setAccessibilityLabel(entry.1)
-            button.frame = CGRect(x: 8 + CGFloat(index % 2) * 116, y: height - 38 - CGFloat(index / 2) * 34, width: 110, height: 29)
+            button.frame = CGRect(x: 8 + CGFloat(index % 2) * (width / 2),
+                                  y: 7 + CGFloat(index / 2) * 34, width: max(0, columnWidth), height: 29)
             button.alignment = .left
             if let tool = entry.3 {
                 button.tag = tool.rawValue
@@ -258,27 +297,42 @@ final class AnnotateToolbar: NSVisualEffectView, NSPopoverDelegate {
             }
             content.addSubview(button)
         }
-        controller.view = content
-        extras.contentViewController = controller
-        extras.contentSize = content.frame.size
-        extras.behavior = .transient
-        extras.animates = false
-        extras.delegate = self
-        extras.show(relativeTo: more.bounds, of: more, preferredEdge: .maxY)
+        // Keep the menu in the capture window's layer tree. A separate popover
+        // can be occluded by the full-screen capture window's shielding level.
+        let menu = NSScrollView()
+        menu.appearance = appearance
+        menu.wantsLayer = true
+        menu.layer?.cornerRadius = 10
+        menu.layer?.borderWidth = 1
+        menu.layer?.borderColor = NSColor.white.withAlphaComponent(0.23).cgColor
+        menu.layer?.masksToBounds = true
+        menu.backgroundColor = NSColor(white: 0.16, alpha: 1)
+        menu.scrollerStyle = .overlay
+        menu.autohidesScrollers = true
+        menu.documentView = content
+        host.addSubview(menu, positioned: .above, relativeTo: self)
+        options = menu
+        positionOptions(menu)
+        menu.contentView.scroll(to: .zero)
+        menu.reflectScrolledClipView(menu.contentView)
     }
 
-    func popoverDidShow(_ notification: Notification) {
-        guard let host = window, let popup = extras.contentViewController?.view.window else { return }
-        popup.level = NSWindow.Level(rawValue: host.level.rawValue + 1)
-        popup.orderFrontRegardless()
-    }
-
-    func popoverDidClose(_ notification: Notification) {
-        for entry in toolButtons where !mainTools.contains(where: { $0.button === entry.button }) {
-            selectedControls.remove(ObjectIdentifier(entry.button))
-        }
-        toolButtons = mainTools
-        extras.contentViewController = nil
+    private func positionOptions(_ menu: NSScrollView) {
+        guard let host = superview, let content = menu.documentView else { return }
+        let safe = host.bounds.insetBy(dx: 6, dy: 6)
+        let anchor = more.convert(more.bounds, to: host)
+        let gap: CGFloat = 6
+        let above = safe.maxY - frame.maxY - gap
+        let below = frame.minY - safe.minY - gap
+        let putAbove = above >= content.frame.height || above >= below
+        let available = putAbove ? above : below
+        let width = min(content.frame.width, safe.width)
+        let overlaysToolbar = available < 41
+        let height = min(content.frame.height, overlaysToolbar ? safe.height : available)
+        let y = overlaysToolbar ? safe.minY : putAbove ? frame.maxY + gap : frame.minY - gap - height
+        menu.frame = CGRect(x: min(max(safe.minX, anchor.maxX - width), safe.maxX - width),
+                            y: y, width: width, height: height)
+        menu.hasVerticalScroller = height < content.frame.height
     }
 
     private func makeButton(symbol: String, title: String = "", label: String, action: Selector) -> NSButton {
@@ -381,22 +435,25 @@ final class AnnotateToolbar: NSVisualEffectView, NSPopoverDelegate {
     @objc private func toggleFormat() {
         if current?.fontSize != nil { delegate?.toolbarToggleTextBackground() } else { delegate?.toolbarToggleDash() }
     }
-    @objc private func undo() { delegate?.toolbarUndo() }
-    @objc private func redo() { delegate?.toolbarRedo() }
+    @objc private func undo() { closeOptions(); delegate?.toolbarUndo() }
+    @objc private func redo() { closeOptions(); delegate?.toolbarRedo() }
     @objc private func copyImage() { closeOptions(); delegate?.toolbarCopy() }
     @objc private func finish() { closeOptions(); delegate?.toolbarComplete() }
     @objc private func moveToolbar() { closeOptions(); delegate?.toolbarMoveToOppositeEdge() }
-    @objc private func longCapture() { closeOptions(); delegate?.toolbarScrollCapture() }
-    @objc private func save() { delegate?.toolbarSave() }
-    @objc private func pin() { delegate?.toolbarPin() }
+    @objc private func startAutoCapture() { closeOptions(); delegate?.toolbarScrollCapture(mode: .automatic) }
+    @objc private func startManualCapture() { closeOptions(); delegate?.toolbarScrollCapture(mode: .manual) }
+    @objc private func save() { closeOptions(); delegate?.toolbarSave() }
+    @objc private func pin() { closeOptions(); delegate?.toolbarPin() }
     @objc private func record() { closeOptions(); delegate?.toolbarRecording() }
     @objc private func ocr() { closeOptions(); delegate?.toolbarOCR() }
-    @objc private func translate() { delegate?.toolbarTranslate() }
-    @objc private func translateFromOptions() { closeOptions(); translate() }
-    @objc private func pinFromOptions() { closeOptions(); pin() }
-    @objc private func saveFromOptions() { closeOptions(); save() }
+    @objc private func translate() { closeOptions(); delegate?.toolbarTranslate() }
     @objc private func qr() { closeOptions(); delegate?.toolbarQR() }
     @objc private func close() { closeOptions(); delegate?.toolbarClose() }
+}
+
+private final class AnnotationOptionsList: NSView {
+    override var isFlipped: Bool { true }
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .arrow) }
 }
 
 private final class AnnotationToolbarScrollView: NSScrollView {

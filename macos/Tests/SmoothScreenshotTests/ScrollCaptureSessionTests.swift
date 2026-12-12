@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import XCTest
 @testable import SmoothScreenshot
@@ -8,12 +9,14 @@ final class ScrollCaptureSessionTests: XCTestCase {
     func testAutomaticSessionReconstructsWholePageAndStopsAtBottom() async throws {
         let page = FakePage(pageHeight: 1600, viewportHeight: 480, width: 320)
         var statuses: [String] = []
+        var previewCount = 0
         let session = ScrollCaptureSession(
             source: page,
             targetFrame: CGRect(x: 0, y: 0, width: 320, height: 480),
             driver: page,
             config: testConfiguration(),
-            status: { statuses.append($0) }
+            status: { statuses.append($0) },
+            onPreview: { _ in previewCount += 1 }
         )
         let outcome = await session.run()
         let result = try XCTUnwrap(outcome)
@@ -22,6 +25,7 @@ final class ScrollCaptureSessionTests: XCTestCase {
         XCTAssertEqual(result.image.height, 1600)
         XCTAssertGreaterThanOrEqual(result.screens, 2)
         XCTAssertTrue(statuses.contains { $0.contains("自动滚动") })
+        XCTAssertEqual(previewCount, 0)
         try XCTAssertSamePixels(result.image, page.fullPage())
     }
 
@@ -63,17 +67,35 @@ final class ScrollCaptureSessionTests: XCTestCase {
     func testManualSessionFollowsAdvancingPage() async throws {
         let page = FakePage(pageHeight: 1600, viewportHeight: 480, width: 320)
         page.autoAdvance = 90
+        var previews: [CGImage] = []
         let session = ScrollCaptureSession(
             source: page,
             targetFrame: CGRect(x: 0, y: 0, width: 320, height: 480),
             driver: nil,
-            config: testConfiguration(maxFrames: 24)
+            config: testConfiguration(maxFrames: 24),
+            onPreview: { previews.append($0) }
         )
         let outcome = await session.run()
         let result = try XCTUnwrap(outcome)
         XCTAssertEqual(result.image.height, 1600)
         XCTAssertEqual(result.outcome, .userFinished)
         XCTAssertGreaterThanOrEqual(result.screens, 2)
+        XCTAssertEqual(previews.count, result.screens)
+        XCTAssertEqual(previews.first?.width, 320)
+        XCTAssertEqual(previews.first?.height, 480)
+        let preview = try XCTUnwrap(previews.last)
+        XCTAssertEqual(preview.width, 132)
+        XCTAssertEqual(preview.height, 660)
+        let finalPixels = try XCTUnwrap(RGBAImage.from(result.image))
+        let small = try XCTUnwrap(RGBAImage.from(preview))
+        // Check points at the beginning, middle and end of the accumulated image.
+        for row in [0, 330, 659] {
+            let sourceRow = (2 * row + 1) * finalPixels.height / (2 * small.height)
+            let sourceX = finalPixels.width / (2 * small.width)
+            let index = (sourceRow * finalPixels.width + sourceX) * 4
+            let destination = row * small.width * 4
+            XCTAssertEqual(small.pixels[destination..<destination + 4], finalPixels.pixels[index..<index + 4])
+        }
         try XCTAssertSamePixels(result.image, page.fullPage())
     }
 
@@ -93,6 +115,62 @@ final class ScrollCaptureSessionTests: XCTestCase {
         XCTAssertEqual(result.outcome, .maxHeight)
         XCTAssertGreaterThanOrEqual(result.image.height, 900)
         XCTAssertLessThan(result.image.height, 1600)
+    }
+
+    @MainActor
+    func testManualCaptureUsesPassThroughMaskAndOnlyTwoToolbarButtons() async throws {
+        let screen = try XCTUnwrap(NSScreen.main)
+        let visible = screen.visibleFrame
+        let selection = visible.insetBy(dx: visible.width / 4, dy: visible.height / 4)
+        let windows = Set(NSApplication.shared.windows)
+        let hud = ScrollCaptureHUD()
+        defer { hud.close() }
+        var cancelled = false
+        var finished = false
+        hud.onCancel = { cancelled = true }
+        hud.onFinish = { finished = true }
+        let page = FakePage(pageHeight: 640, viewportHeight: 240, width: 180)
+        let frame = try await page.capture()
+        hud.show(on: screen, selection: selection, mode: .manual)
+        hud.updatePreview(frame)
+        let overlayWindows = NSApp.windows.filter { !windows.contains($0) && $0.isVisible }
+        XCTAssertEqual(overlayWindows.count, 3)
+        let mask = try XCTUnwrap(overlayWindows.first { $0.frame == screen.frame })
+        XCTAssertTrue(mask.ignoresMouseEvents)
+        XCTAssertFalse(mask.isOpaque)
+        let shadeLayers = try XCTUnwrap(mask.contentView?.layer?.sublayers).filter { $0.backgroundColor != nil }
+        let hole = selection.offsetBy(dx: -screen.frame.minX, dy: -screen.frame.minY)
+        XCTAssertEqual(shadeLayers.count, 4)
+        XCTAssertTrue(shadeLayers.allSatisfy { $0.frame.intersection(hole).isEmpty })
+        let toolbar = try XCTUnwrap(overlayWindows.first { !$0.ignoresMouseEvents })
+        XCTAssertTrue(visible.contains(toolbar.frame))
+        XCTAssertGreaterThanOrEqual(toolbar.frame.minY, selection.maxY)
+        let controls = try XCTUnwrap(toolbar.contentView?.subviews)
+        XCTAssertEqual(controls.count, 2)
+        let cancel = try XCTUnwrap(controls.first as? NSButton)
+        let finish = try XCTUnwrap(controls.last as? NSButton)
+        XCTAssertEqual(cancel.title, "")
+        XCTAssertEqual(finish.title, "")
+        XCTAssertEqual(cancel.contentTintColor, .systemRed)
+        XCTAssertEqual(finish.contentTintColor, .systemGreen)
+        XCTAssertNotNil(cancel.image)
+        XCTAssertNotNil(finish.image)
+        cancel.performClick(nil)
+        finish.performClick(nil)
+        XCTAssertTrue(cancelled && finished)
+        let preview = try XCTUnwrap(overlayWindows.first { $0 !== mask && $0 !== toolbar })
+        XCTAssertFalse(preview.isKeyWindow)
+        XCTAssertTrue(preview.ignoresMouseEvents)
+        XCTAssertTrue(visible.contains(preview.frame))
+        XCTAssertLessThan(preview.frame.minY, visible.midY)
+        XCTAssertEqual(preview.frame.minY - visible.minY, 18, accuracy: 1)
+        XCTAssertEqual(visible.maxX - preview.frame.maxX, 18, accuracy: 1)
+        let imageView = try XCTUnwrap(preview.contentView?.subviews.first as? NSImageView)
+        XCTAssertEqual(imageView.image?.size.height, 240)
+        hud.updatePreview(try page.fullPage())
+        XCTAssertEqual(imageView.image?.size.height, 640)
+        hud.close()
+        XCTAssertTrue(overlayWindows.allSatisfy { !$0.isVisible })
     }
 
     private func testConfiguration(maxFrames: Int = 0) -> ScrollCaptureConfiguration {

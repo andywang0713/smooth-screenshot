@@ -218,7 +218,7 @@ final class EditorController: NSObject, AnnotateToolbarDelegate, NSWindowDelegat
     func toolbarClose() { window?.close() }
 
     fileprivate func mouseDown(at viewPoint: CGPoint, flags: NSEvent.ModifierFlags, clicks: Int) {
-        toolbar.closeOptions()
+        if toolbar.isShowingOptions { toolbar.closeOptions(); return }
         textInserter.commit()
         let layout = layout()
         let pixel = layout.pixelPoint(viewPoint)
@@ -260,7 +260,10 @@ final class EditorController: NSObject, AnnotateToolbarDelegate, NSWindowDelegat
         annotator.mouseUp(at: layout().pixelPoint(viewPoint))
         refreshToolbar()
     }
-    fileprivate func rightClick() { annotator.cancelDraft() }
+    fileprivate func rightClick() {
+        if toolbar.isShowingOptions { toolbar.closeOptions(); return }
+        annotator.cancelDraft()
+    }
 
     private func editText(_ markup: Markup) {
         guard let original = annotator.beginTextEditing(id: markup.id), let pixel = original.points.first else { return }
@@ -272,6 +275,7 @@ final class EditorController: NSObject, AnnotateToolbarDelegate, NSWindowDelegat
     }
 
     fileprivate func keyDown(_ event: NSEvent) {
+        if event.keyCode == 53, toolbar.isShowingOptions { toolbar.closeOptions(); return }
         if window?.firstResponder is NSTextView { return }
         let flags = event.modifierFlags
         let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
